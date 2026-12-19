@@ -1,0 +1,3 @@
+# Only needed for agent mode (Fetch.ai uAgents / Agent Chat Protocol).
+# The core (bountygate.py) and CLI fallback are pure standard library.
+uagents
