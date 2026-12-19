@@ -13,7 +13,6 @@ hosted agents get their identity from the platform (agent = Agent()).
 Author: jikala. License: MIT. Built for Merry Shipmas (Fetch.ai / ASI:One).
 """
 
-from __future__ import annotations
 
 import ipaddress
 import re
