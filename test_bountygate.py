@@ -1,6 +1,9 @@
 """Tests for BountyGate core. Run: python3 -m unittest -v"""
 
+import pathlib
+import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 import bountygate
@@ -12,8 +15,10 @@ from bountygate import (
     analyze_html,
     analyze_url,
     extract_url,
+    extract_urls,
     fetch_url,
     format_report,
+    validate_url,
 )
 
 GO_HTML = """
@@ -138,6 +143,7 @@ class FetchTests(unittest.TestCase):
         class FakeResponse:
             headers = mock.Mock()
             headers.get_content_charset = lambda self=None: "utf-8"
+            headers.get_content_type = lambda self=None: "text/html"
 
             def read(self, n):
                 captured["read_n"] = n
@@ -149,13 +155,14 @@ class FetchTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        def fake_urlopen(request, timeout):
-            captured["ua"] = request.get_header("User-agent")
-            captured["timeout"] = timeout
-            return FakeResponse()
+        class FakeOpener:
+            def open(self, request, timeout):
+                captured["ua"] = request.get_header("User-agent")
+                captured["timeout"] = timeout
+                return FakeResponse()
 
-        with mock.patch.object(bountygate.urllib.request, "urlopen",
-                               fake_urlopen):
+        with mock.patch.object(bountygate.urllib.request, "build_opener",
+                               lambda handler: FakeOpener()):
             html, truncated = fetch_url("https://example.com/bounty",
                                         max_bytes=1000)
         self.assertEqual(captured["ua"], "BountyGateAgent/1.0")
@@ -187,6 +194,200 @@ class FetchTests(unittest.TestCase):
         report = analyze_url("https://example.com/")
         # example.com is not a bounty program: nothing verified -> NO-GO.
         self.assertEqual(report.verdict, VERDICT_NO_GO)
+
+
+def _fake_opener(body=b"<html>ok</html>", charset="utf-8",
+                 ctype="text/html", error=None):
+    class FakeResponse:
+        headers = mock.Mock()
+        headers.get_content_charset = lambda self=None: charset
+        headers.get_content_type = lambda self=None: ctype
+
+        def read(self, n=-1):
+            return body[:n] if n >= 0 else body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            if error is not None:
+                raise error
+            return FakeResponse()
+
+    return lambda handler: FakeOpener()
+
+
+class EdgeCaseTests(unittest.TestCase):
+    def test_extract_bare_uppercase_and_multi_urls(self):
+        self.assertEqual(extract_url("cek examplebank.com/bounty dong"),
+                         "https://examplebank.com/bounty")
+        self.assertEqual(extract_url("cek www.examplebank.com/bounty"),
+                         "https://www.examplebank.com/bounty")
+        self.assertEqual(extract_url("cek HTTPS://EXAMPLEBANK.COM/bounty"),
+                         "HTTPS://EXAMPLEBANK.COM/bounty")
+        self.assertEqual(
+            extract_urls("https://a.example.com/x lalu b.example.com/y "
+                         "dan https://a.example.com/x"),
+            ["https://a.example.com/x", "https://b.example.com/y"])
+        # an email address is not a bare URL; ftp/file are not fetched
+        self.assertIsNone(extract_url("email security@examplebank.com"))
+        self.assertIsNone(extract_url("ftp://examplebank.com/x"))
+        self.assertIsNone(extract_url("file:///etc/passwd"))
+        self.assertIsNone(extract_url("halo, tidak ada link"))
+
+    def test_validate_rejects_private_disguises_and_bad_urls(self):
+        for url in ("http://127.1/admin", "http://2130706433/admin",
+                    "http://0x7f000001/admin", "http://0177.0.0.1/admin",
+                    "http://100.64.0.1/", "http://foo.localhost/",
+                    "http://[::ffff:127.0.0.1]/",
+                    "https://example.com:99999/", "https://example.com:abc/",
+                    "https://[invalid", "https://exa mple.com/",
+                    "example.com/bounty", "ftp://example.com/x",
+                    "file:///etc/passwd"):
+            with self.assertRaises(FetchError, msg=url):
+                validate_url(url)
+        self.assertEqual(validate_url("https://example.com/bounty"),
+                         "https://example.com/bounty")
+
+    def test_credentials_rejected_and_never_echoed(self):
+        url = "https://user:secretpass@example.com/bounty"
+        with self.assertRaises(FetchError):
+            validate_url(url)
+        report = analyze_url(url)
+        self.assertEqual(report.verdict, VERDICT_NO_GO)
+        self.assertNotIn("secretpass", format_report(report))
+        self.assertNotIn("secretpass", report.fetch_error)
+
+    def test_redirect_to_private_or_ftp_rejected(self):
+        handler = bountygate._ValidatingRedirectHandler()
+        request = bountygate.urllib.request.Request("https://example.com/")
+        for target in ("http://127.0.0.1/admin", "http://2130706433/",
+                       "ftp://example.com/x",
+                       "https://user:pass@example.com/"):
+            with self.assertRaises(FetchError, msg=target):
+                handler.redirect_request(request, None, 302, "Found",
+                                         {}, target)
+        ok = handler.redirect_request(request, None, 302, "Found", {},
+                                      "https://example.com/bounty")
+        self.assertEqual(ok.full_url, "https://example.com/bounty")
+
+    def test_fetch_bogus_charset_binary_and_timeout(self):
+        with mock.patch.object(bountygate.urllib.request, "build_opener",
+                               _fake_opener(charset="bogus-charset-xyz")):
+            html, truncated = fetch_url("https://example.com/bounty")
+        self.assertIn("ok", html)
+        self.assertFalse(truncated)
+        with mock.patch.object(
+                bountygate.urllib.request, "build_opener",
+                _fake_opener(body=b"%PDF-1.4 binary",
+                             ctype="application/pdf")):
+            with self.assertRaises(FetchError):
+                fetch_url("https://example.com/policy.pdf")
+        with mock.patch.object(
+                bountygate.urllib.request, "build_opener",
+                _fake_opener(error=urllib.error.URLError(
+                    TimeoutError("timed out")))):
+            with self.assertRaises(FetchError):
+                fetch_url("https://example.com/bounty")
+
+    def test_fetch_over_512kb_truncates_and_warns(self):
+        with mock.patch.object(
+                bountygate.urllib.request, "build_opener",
+                _fake_opener(body=b"a" * (bountygate.MAX_PAGE_BYTES + 1))):
+            html, truncated = fetch_url("https://example.com/bounty")
+        self.assertEqual(len(html), bountygate.MAX_PAGE_BYTES)
+        self.assertTrue(truncated)
+        report = analyze_html(GO_HTML, "https://examplebank.com/bounty",
+                              truncated=True)
+        self.assertEqual(report.verdict, VERDICT_CONDITIONAL)
+
+    def test_fee_ambiguous_and_negated(self):
+        conflicting = analyze_html(
+            "<p>No submission fee. A submission fee of $25 applies to "
+            "duplicate reports.</p><p>We provide safe harbor.</p>",
+            "https://examplebank.com/bounty")
+        self.assertEqual(conflicting.fee_status, "conflicting")
+        waived = analyze_html(
+            "<p>The submission fee is waived; critical reward $5,000.</p>"
+            "<p>We provide safe harbor.</p>",
+            "https://examplebank.com/bounty")
+        self.assertEqual(waived.fee_status, "free")
+        negated = analyze_html(
+            "<p>You do not pay a fee to submit a report.</p>"
+            "<p>We provide safe harbor.</p>",
+            "https://examplebank.com/bounty")
+        self.assertEqual(negated.fee_status, "free")
+        zero_credits = analyze_html(
+            "<p>It costs 0 credits to submit.</p>"
+            "<p>We provide safe harbor.</p>",
+            "https://examplebank.com/bounty")
+        self.assertEqual(zero_credits.fee_status, "free")
+
+    def test_safe_harbor_ambiguous_and_negated(self):
+        for text in ("Safe harbor does not apply to this program.",
+                     "Testing is without safe harbor protection.",
+                     "Safe harbor: none."):
+            report = analyze_html(
+                f"<p>Free to submit. {text}</p>",
+                "https://examplebank.com/bounty")
+            self.assertEqual(report.safe_harbor_status, "none", text)
+            self.assertEqual(report.verdict, VERDICT_NO_GO, text)
+        heading_only = analyze_html(
+            "<h2>Safe Harbor</h2><p>Free to submit. See our lawyers.</p>",
+            "https://examplebank.com/bounty")
+        self.assertEqual(heading_only.safe_harbor_status, "partial")
+
+    def test_out_of_scope_only_is_not_scope(self):
+        report = analyze_html(
+            "<p>Free to submit. We provide safe harbor.</p>"
+            "<p>Out of scope: admin.examplebank.com</p>",
+            "https://examplebank.com/bounty")
+        self.assertNotIn("admin.examplebank.com", report.scope_assets)
+        scope_gate = next(g for g in report.gates if g.name == "Scope")
+        self.assertEqual(scope_gate.status, "warn")
+
+    def test_mailto_channel_and_data_uri_not_portal(self):
+        report = analyze_html(
+            "<p>Free to submit. We provide safe harbor. "
+            "In scope: app.examplebank.com. Critical up to $5,000</p>"
+            '<a href="mailto:security@examplebank.com">Contact us</a>',
+            "https://examplebank.com/bounty")
+        self.assertIn("security@examplebank.com", report.submit_emails)
+        data_uri = analyze_html(
+            "<p>Free to submit. We provide safe harbor.</p>"
+            '<a href="data:text/html,submit">x</a>',
+            "https://examplebank.com/bounty")
+        self.assertEqual(data_uri.submit_portal, "")
+
+    def test_agentverse_exec_without_sys_modules(self):
+        """Simulate the Agentverse runner: exec the single file in a fresh
+        namespace that is not registered in sys.modules, with uagents
+        unavailable. Must not raise (dataclass/future-annotations trap)."""
+        source = (pathlib.Path(__file__).with_name("agentverse_agent.py")
+                  .read_text(encoding="utf-8"))
+        self.assertNotIn("from __future__ import annotations", source)
+        namespace = {"__name__": "agentverse_sim"}
+        saved = sys.modules.get("uagents", "missing")
+        sys.modules["uagents"] = None  # force ImportError in the wrapper
+        try:
+            exec(compile(source, "agentverse_agent.py", "exec"), namespace)
+        finally:
+            if saved == "missing":
+                sys.modules.pop("uagents", None)
+            else:
+                sys.modules["uagents"] = saved
+        self.assertNotIn("agentverse_sim", sys.modules)
+        self.assertIn("BountyGate", namespace["handle_chat_text"]("halo"))
+        self.assertEqual(
+            namespace["extract_url"]("cek examplebank.com/bounty"),
+            "https://examplebank.com/bounty")
+        multi = namespace["handle_chat_text"](
+            "ftp://examplebank.com/x")
+        self.assertIn("BountyGate", multi)  # help text, no fetch attempt
 
 
 if __name__ == "__main__":

@@ -13,9 +13,10 @@ hosted agents get their identity from the platform (agent = Agent()).
 Author: jikala. License: MIT. Built for Merry Shipmas (Fetch.ai / ASI:One).
 """
 
-
+import http.client
 import ipaddress
 import re
+import socket
 import sys
 import urllib.error
 import urllib.request
@@ -44,23 +45,76 @@ class FetchError(Exception):
 def _reject_private_host(hostname: str) -> None:
     """Refuse literal private/loopback targets (basic SSRF hygiene)."""
     host = hostname.strip().lower().rstrip(".")
-    if host in {"localhost"} or host.endswith(".local"):
+    if host == "localhost" or host.endswith((".localhost", ".local")):
         raise FetchError(f"refusing to fetch local host: {hostname}")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return  # a DNS name, not an IP literal
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        # inet_aton forms a resolver may still honour: 127.1, 2130706433,
+        # 0x7f000001, 0177.0.0.1 -- all loopback in disguise.
+        if not re.fullmatch(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*",
+                            host):
+            return  # a DNS name, not an IP literal
+        try:
+            ip = ipaddress.ip_address(
+                socket.inet_ntoa(socket.inet_aton(host)))
+        except OSError:
+            raise FetchError(f"invalid host: {hostname}") from None
+    if (not ip.is_global or ip.is_private or ip.is_loopback
+            or ip.is_link_local or ip.is_reserved):
         raise FetchError(f"refusing to fetch non-public address: {hostname}")
+
+
+def _redact_url(url: str) -> str:
+    """URL safe to quote back: userinfo (credentials) stripped."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "(url tidak valid)"
+    if not (parsed.username or parsed.password):
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = host + (f":{port}" if port else "")
+    return parsed._replace(netloc=netloc).geturl()
 
 
 def validate_url(url: str) -> str:
     url = url.strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise FetchError(f"not a valid http(s) URL: {url!r}")
-    _reject_private_host(parsed.hostname or "")
+    if any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise FetchError("URL mengandung spasi/karakter kontrol")
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        raise FetchError("not a valid http(s) URL") from None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise FetchError(f"not a valid http(s) URL: {_redact_url(url)!r}")
+    if parsed.username or parsed.password:
+        raise FetchError("URL dengan kredensial (user:pass@) tidak diterima; "
+                         "kirim URL publik tanpa kredensial")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise FetchError("port tidak valid pada URL") from None
+    _reject_private_host(parsed.hostname)
     return url
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect hop (no redirect into private/ftp/creds)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_TEXT_CONTENT_TYPES = {"application/xhtml+xml", "application/xml",
+                       "application/json"}
 
 
 def fetch_url(url: str, timeout: float = FETCH_TIMEOUT_SECONDS,
@@ -71,14 +125,30 @@ def fetch_url(url: str, timeout: float = FETCH_TIMEOUT_SECONDS,
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8",
     })
+    opener = urllib.request.build_opener(_ValidatingRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
+            ctype = (response.headers.get_content_type() or "").lower()
+            if ctype and not (ctype.startswith("text/")
+                              or ctype in _TEXT_CONTENT_TYPES
+                              or ctype.endswith("+xml")):
+                raise FetchError(
+                    f"konten bukan halaman teks/HTML ({ctype}); "
+                    "tidak dianalisis")
             raw = response.read(max_bytes + 1)
             charset = response.headers.get_content_charset() or "utf-8"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise FetchError(f"fetch failed for {url}: {exc}") from exc
+    except FetchError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError,
+            http.client.HTTPException, ValueError) as exc:
+        raise FetchError(
+            f"fetch failed for {_redact_url(url)}: {exc}") from exc
     truncated = len(raw) > max_bytes
-    return raw[:max_bytes].decode(charset, errors="replace"), truncated
+    try:
+        text = raw[:max_bytes].decode(charset, errors="replace")
+    except (LookupError, ValueError):  # bogus charset label from server
+        text = raw[:max_bytes].decode("utf-8", errors="replace")
+    return text, truncated
 
 
 # --------------------------------------------------------------------------
@@ -148,7 +218,7 @@ def html_to_text(html: str) -> tuple[str, list[str], str]:
 _AMOUNT = r"\$?\s?\d[\d,]*(?:\.\d+)?"
 
 _PAID_FEE_PATTERNS = [
-    r"(?:submission|entry|participation|reporting)\s+fee[^.\n]{0,60}?(" + _AMOUNT + r")",
+    r"(?:submission|entry|participation|reporting)\s+fee[^.\n;]{0,60}?(" + _AMOUNT + r")",
     r"(" + _AMOUNT + r")\s+(?:submission|entry)\s+fee",
     r"fee\s+(?:of|is|:)\s*(" + _AMOUNT + r")\s*(?:to\s+submit|per\s+(?:submission|report))",
     r"pay\s+(?:a\s+)?fee\s+to\s+submit",
@@ -168,22 +238,39 @@ _FREE_FEE_PATTERNS = [
     r"free\s+entry\b",
     r"submissions?\s+are\s+free\b",
     r"no\s+cost\s+to\s+(?:submit|participate)\b",
+    r"(?:submission\s+|entry\s+)?fee\s+(?:is\s+)?waived\b",
+    r"waived\s+(?:submission\s+|entry\s+)?fee\b",
+    r"(?:do|does)\s+not\s+(?:pay|charge)[^.\n]{0,30}?\bfee\b",
+    r"no\s+charge\s+to\s+(?:submit|participate)\b",
+    r"\b0\s+credits?\s+(?:to|per|for\s+each)\s+(?:submit|submission|report)",
+    r"costs?\s+0\s+credits?\s+to\s+submit",
 ]
 
 _NO_SAFE_HARBOR_PATTERNS = [
     r"no\s+safe\s+harbou?r\b",
     r"safe\s+harbou?r\s+(?:is\s+)?not\s+(?:provided|offered|guaranteed)",
-    r"does\s+not\s+provide\s+(?:a\s+)?safe\s+harbou?r",
+    r"does\s+not\s+(?:provide|offer|grant|guarantee)\s+(?:a\s+)?safe\s+harbou?r",
+    r"safe\s+harbou?r\s+(?:does\s+not\s+apply|is\s+not\s+applicable)",
+    r"safe\s+harbou?r\s*:\s*(?:none|no|not\s+provided)\b",
+    r"safe\s+harbou?r\s+is\s+(?:absent|unavailable)\b",
+    r"without\s+(?:a\s+)?safe\s+harbou?r\b",
+    r"not\s+covered\s+by\s+(?:a\s+)?safe\s+harbou?r\b",
 ]
 
 _SAFE_HARBOR_PATTERNS = [
-    r"safe\s+harbou?r\b",
+    r"(?:provide|provides|offer|offers|grant|grants|extend|extends)"
+    r"[^.\n]{0,40}?safe\s+harbou?r\b",
+    r"safe\s+harbou?r\s+(?:policy|protection|provision|for)\b",
+    r"under\s+(?:our|the)\s+safe\s+harbou?r\b",
     r"will\s+not\s+(?:pursue|initiate|take)\s+legal\s+action[^.\n]{0,100}good\s+faith",
     r"no\s+legal\s+action\s+against[^.\n]{0,80}good\s+faith",
     r"will\s+not\s+bring\s+(?:a\s+)?(?:lawsuit|legal\s+claim)[^.\n]{0,100}good\s+faith",
 ]
 
 _PARTIAL_SAFE_HARBOR_PATTERNS = [
+    # A bare "safe harbor" mention/heading is only a partial signal: it is
+    # not by itself a promise of protection.
+    r"safe\s+harbou?r\b",
     r"good\s+faith\b",
     r"authori[sz]ed\s+(?:security\s+)?testing\b",
     r"permission\s+to\s+(?:test|conduct\s+security\s+research)",
@@ -279,12 +366,43 @@ class Report:
     fetch_error: str = ""
 
 
+_URL_RE = re.compile(r'https?://[^\s<>()\[\]"\']+', re.IGNORECASE)
+_BARE_URL_RE = re.compile(
+    r'(?<![\w@./-])(?:www\.)?(?:[a-z0-9-]+\.)+'
+    r'(?:com|io|org|net|app|dev|co|id|xyz|ai|gg|me|info|site|online|'
+    r'cloud|tech|finance|exchange|gov|edu)'
+    r'(?:/[^\s<>()\[\]"\']*)?', re.IGNORECASE)
+
+
+def extract_urls(text: str) -> list[str]:
+    """All URLs in a chat message, in order, de-duplicated.
+
+    Bare domains (example.com/bounty, www.example.com) count too and are
+    upgraded to https. Trailing chat punctuation is stripped.
+    """
+    text = text or ""
+    found: list[tuple[int, str]] = []
+    spans = []
+    for match in _URL_RE.finditer(text):
+        spans.append(match.span())
+        found.append((match.start(),
+                      match.group(0).rstrip(".,;:!?)*~")))
+    for match in _BARE_URL_RE.finditer(text):
+        if any(start <= match.start() < end for start, end in spans):
+            continue
+        found.append((match.start(),
+                      "https://" + match.group(0).rstrip(".,;:!?)*~")))
+    urls: list[str] = []
+    for _, url in sorted(found):
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
 def extract_url(text: str) -> str | None:
-    """First http(s) URL in a chat message, trailing punctuation stripped."""
-    match = re.search(r"https?://[^\s<>()\[\]\"']+", text)
-    if not match:
-        return None
-    return match.group(0).rstrip(".,;:!?)")
+    """First URL in a chat message, or None."""
+    urls = extract_urls(text)
+    return urls[0] if urls else None
 
 
 def analyze_html(html: str, source_url: str, truncated: bool = False) -> Report:
@@ -296,6 +414,10 @@ def analyze_html(html: str, source_url: str, truncated: bool = False) -> Report:
     paid_evidence = None
     for pattern in _PAID_FEE_PATTERNS:
         for match in re.finditer(pattern, lowered):
+            before = lowered[max(0, match.start() - 40):match.start()]
+            if re.search(r"\b(do not|does not|never|not required|"
+                         r"no need to)\b[^.\n]*$", before):
+                continue  # "you do not pay a fee to submit" is not paid
             if not _is_zero_amount(match):
                 paid_evidence = _evidence(text, match)
                 break
@@ -330,12 +452,17 @@ def analyze_html(html: str, source_url: str, truncated: bool = False) -> Report:
 
     # --- scope -------------------------------------------------------------
     scope_assets: list[str] = []
+    out_assets: set[str] = set()
+    seen_scope_keyword = False
     for line in text.splitlines():
         if _SCOPE_LINE_RE.search(line):
+            seen_scope_keyword = True
+            if re.search(r"out[-\s]?of[-\s]?scope", line, re.IGNORECASE):
+                out_assets.update(d.lower()
+                                  for d in _DOMAIN_RE.findall(line))
+                continue
             if len(report.scope_lines) < 5 and len(line) > 12:
                 report.scope_lines.append(line[:180])
-            if re.search(r"out[-\s]?of[-\s]?scope", line, re.IGNORECASE):
-                continue
             for domain in _DOMAIN_RE.findall(line):
                 domain = domain.lower()
                 if domain not in _DOMAIN_DENYLIST and domain not in scope_assets:
@@ -343,14 +470,20 @@ def analyze_html(html: str, source_url: str, truncated: bool = False) -> Report:
     # Wildcard assets anywhere on the page are almost always scope.
     for domain in _DOMAIN_RE.findall(text):
         domain = domain.lower()
-        if domain.startswith("*.") and domain not in scope_assets:
+        if (domain.startswith("*.") and domain not in scope_assets
+                and domain not in out_assets):
             scope_assets.append(domain)
-    if not scope_assets:
+    scope_assets = [a for a in scope_assets if a not in out_assets]
+    if not scope_assets and not seen_scope_keyword:
+        # No scope section at all: fall back to domains mentioned, but never
+        # invent scope when the page does talk about scope (e.g. only an
+        # out-of-scope list) and the assets simply were not captured.
         source_host = (urlparse(source_url).hostname or "").lower()
         for domain in _DOMAIN_RE.findall(text):
             domain = domain.lower()
             if (domain not in _DOMAIN_DENYLIST and domain != source_host
-                    and domain not in scope_assets):
+                    and domain not in scope_assets
+                    and domain not in out_assets):
                 scope_assets.append(domain)
             if len(scope_assets) >= 10:
                 break
@@ -378,13 +511,21 @@ def analyze_html(html: str, source_url: str, truncated: bool = False) -> Report:
         report.reward_status = "unknown"
 
     # --- submission channel --------------------------------------------------
-    emails = sorted(set(_EMAIL_RE.findall(text)),
+    email_set = set(_EMAIL_RE.findall(text))
+    for href in links:
+        if href.lower().startswith("mailto:"):
+            addr = href[7:].split("?")[0].strip()
+            if _EMAIL_RE.fullmatch(addr):
+                email_set.add(addr)
+    emails = sorted(email_set,
                     key=lambda e: (0 if re.search(r"security|bug|disclosure|bounty",
                                                   e, re.IGNORECASE) else 1, e))
     report.submit_emails = emails[:3]
     for href in links:
+        if urlparse(href).scheme.lower() not in {"", "http", "https"}:
+            continue  # data:/javascript:/tel:/mailto: are not portals
         if re.search(r"(submit|report|disclosure|bounty)", href, re.IGNORECASE) \
-                and not href.lower().startswith(("mailto:", "#", "javascript:")):
+                and not href.startswith("#"):
             report.submit_portal = href
             break
     if not report.submit_portal and _PORTAL_TEXT_RE.search(text):
@@ -513,7 +654,7 @@ def analyze_url(url: str) -> Report:
     try:
         html, truncated = fetch_url(url)
     except FetchError as exc:
-        report = Report(source_url=url, verdict=VERDICT_NO_GO,
+        report = Report(source_url=_redact_url(url), verdict=VERDICT_NO_GO,
                         fetch_error=str(exc))
         report.gates = [Gate("Fetch halaman", "fail",
                              "Halaman program tidak bisa diambil, jadi fee, "
@@ -521,7 +662,8 @@ def analyze_url(url: str) -> Report:
                              "Jangan testing berdasarkan tebakan.", str(exc))]
         report.checklist = _build_checklist(report)
         return report
-    return analyze_html(html, source_url=url, truncated=truncated)
+    return analyze_html(html, source_url=_redact_url(url),
+                        truncated=truncated)
 
 
 # --------------------------------------------------------------------------
@@ -590,16 +732,28 @@ HELP_TEXT = (
     "Halo, saya BountyGate. Tempel URL halaman program bug bounty, "
     "saya cek fee submit, safe harbor, scope, reward, dan kanal report, "
     "lalu saya beri vonis GO / GO BERSYARAT / NO-GO beserta alasannya. "
-    "Contoh: https://example.com/security/bug-bounty"
+    "Contoh: https://example.com/security/bug-bounty "
+    "(http/https saja, satu URL per pesan)"
 )
 
 
 def handle_chat_text(text: str) -> str:
     """Pure chat logic: URL in, verdict report out (HELP_TEXT if no URL)."""
-    url = extract_url(text or "")
-    if not url:
+    urls = extract_urls(text or "")
+    if not urls:
         return HELP_TEXT
-    return format_report(analyze_url(url))
+    try:
+        reply = format_report(analyze_url(urls[0]))
+    except Exception:  # never leave a chat request unanswered
+        return ("🔴 BountyGate: NO-GO\n"
+                "Halaman program tidak bisa dianalisis, jadi fee, safe "
+                "harbor, dan scope belum terverifikasi. Jangan testing "
+                "berdasarkan tebakan; coba lagi atau kirim URL resmi "
+                "halaman programnya.")
+    if len(urls) > 1:
+        reply += (f"\n\nCatatan: {len(urls) - 1} URL lain diabaikan; "
+                  "kirim satu URL per pesan agar dicek satu per satu.")
+    return reply
 
 
 try:

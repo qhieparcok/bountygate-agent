@@ -18,28 +18,38 @@ Environment (uAgents mode):
 Author: jikala. License: MIT.
 """
 
-from __future__ import annotations
-
 import os
 import sys
 
-from bountygate import analyze_url, extract_url, format_report
+from bountygate import analyze_url, extract_urls, format_report
 from bountygate import main as cli_main
 
 HELP_TEXT = (
     "Halo, saya BountyGate. Tempel URL halaman program bug bounty, "
     "saya cek fee submit, safe harbor, scope, reward, dan kanal report, "
     "lalu saya beri vonis GO / GO BERSYARAT / NO-GO beserta alasannya. "
-    "Contoh: https://example.com/security/bug-bounty"
+    "Contoh: https://example.com/security/bug-bounty "
+    "(http/https saja, satu URL per pesan)"
 )
 
 
 def handle_chat_text(text: str) -> str:
     """Pure chat logic, shared by the ACP handler and local testing."""
-    url = extract_url(text or "")
-    if not url:
+    urls = extract_urls(text or "")
+    if not urls:
         return HELP_TEXT
-    return format_report(analyze_url(url))
+    try:
+        reply = format_report(analyze_url(urls[0]))
+    except Exception:  # never leave a chat request unanswered
+        return ("🔴 BountyGate: NO-GO\n"
+                "Halaman program tidak bisa dianalisis, jadi fee, safe "
+                "harbor, dan scope belum terverifikasi. Jangan testing "
+                "berdasarkan tebakan; coba lagi atau kirim URL resmi "
+                "halaman programnya.")
+    if len(urls) > 1:
+        reply += (f"\n\nCatatan: {len(urls) - 1} URL lain diabaikan; "
+                  "kirim satu URL per pesan agar dicek satu per satu.")
+    return reply
 
 
 # ---------------------------------------------------------------------------

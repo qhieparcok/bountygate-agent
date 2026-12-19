@@ -41,7 +41,10 @@ duplicate check, evidence to prepare, and a final fee check on the actual
 submit screen.
 
 Fetching is polite and bounded: `User-Agent: BountyGateAgent/1.0`, 10-second
-timeout, 512 KB size cap, http(s) only, private/loopback targets refused.
+timeout, 512 KB size cap, http(s) only, private/loopback targets refused
+(including disguised IP forms and redirect hops), credential-bearing URLs
+refused, and non-text/binary responses not analyzed. Bare domains pasted in
+chat (`example.com/bounty`) are accepted and upgraded to https.
 
 ## Run it
 
@@ -54,7 +57,7 @@ python3 bountygate.py https://example.com/security/bug-bounty
 # Or the bundled fictional sample (no network needed)
 python3 agent.py --cli examples/sample-program.html
 
-# Tests (12 tests; the one live-URL test skips itself when offline)
+# Tests (23 tests; the one live-URL test skips itself when offline)
 python3 -m unittest -v
 ```
 
@@ -125,7 +128,9 @@ Catatan: vonis hanya dari sinyal di halaman yang diambil. Yang tidak ditemukan =
 ```text
 bountygate.py                  core: fetch, extract, verdict, formatting, CLI
 agent.py                       uAgents ACP wrapper + CLI fallback
-test_bountygate.py             12 unit tests (GO / paid-fee NO-GO /
+agentverse_agent.py            single-file Agentverse hosted agent (paste
+                               into the Build tab; no future-annotations)
+test_bountygate.py             23 unit tests (GO / paid-fee NO-GO /
                                no-safe-harbor NO-GO / conditional / fetch)
 examples/sample-program.html   fictional GO program page for offline demo
 requirements.txt               uagents (agent mode only; core needs nothing)
