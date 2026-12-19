@@ -670,32 +670,78 @@ _STATUS_ICON = {"pass": "✅", "warn": "⚠️", "fail": "⛔"}
 _VERDICT_ICON = {VERDICT_GO: "🟢", VERDICT_CONDITIONAL: "🟡", VERDICT_NO_GO: "🔴"}
 
 
+def _short(text: str, limit: int = 70) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 def format_report(report: Report) -> str:
-    lines = [f"{_VERDICT_ICON[report.verdict]} BountyGate: {report.verdict}"]
-    if report.title:
-        lines.append(f"Program: {report.title}")
-    lines.append(f"URL: {report.source_url}")
-    lines.append("")
-    lines.append("Gate-check:")
-    for gate in report.gates:
-        lines.append(f"{_STATUS_ICON[gate.status]} {gate.name}: {gate.detail}")
-        if gate.evidence:
-            lines.append(f'   Bukti: "{gate.evidence}"')
-    if report.rewards:
-        lines.append("")
-        lines.append("Reward disebut:")
-        lines.extend(f"- {reward}" for reward in report.rewards)
-    if report.prohibitions:
-        lines.append("")
-        lines.append("Larangan penting di halaman:")
-        lines.extend(f"- {item}" for item in report.prohibitions)
-    lines.append("")
-    lines.append("Checklist sebelum testing:")
-    lines.extend(f"{i}. {item}" for i, item in enumerate(report.checklist, 1))
-    lines.append("")
-    lines.append("Catatan: vonis hanya dari sinyal di halaman yang diambil. "
-                 "Yang tidak ditemukan = belum terverifikasi, bukan berarti aman.")
-    return "\n".join(lines)
+    """Short chat reply: verdict + 5 gate lines + 1 checklist line.
+
+    Fetch failure is 3 lines. Detail stays in the Report object; the chat
+    answer is deliberately compact so it can be read at a glance.
+    """
+    host = urlparse(report.source_url).hostname or report.source_url
+    name = _short(report.title, 60) or host
+    icon = _VERDICT_ICON[report.verdict]
+    if report.fetch_error:
+        return "\n".join([
+            f"{icon} {report.verdict} — {name}",
+            f"⛔ Halaman tidak bisa diambil: {_short(report.fetch_error, 90)}",
+            "Saran: cek URL / kirim link program resmi; jangan testing "
+            "dari tebakan.",
+        ])
+
+    gates = {gate.name: gate for gate in report.gates}
+
+    def evidence(gate_name: str) -> str:
+        gate = gates.get(gate_name)
+        if gate and gate.status != "pass" and gate.evidence:
+            return f' "{_short(gate.evidence)}"'
+        return ""
+
+    fee = {
+        "free": "✅ Fee: $0, gratis",
+        "paid": "⛔ Fee: berbayar — hard stop, jangan submit",
+        "conflicting": "⚠️ Fee: sinyal bertentangan, cek layar submit",
+        "unknown": "⚠️ Fee: tidak ditemukan, belum terverifikasi",
+    }[report.fee_status] + evidence("Fee submit")
+    safe = {
+        "explicit": "✅ Safe harbor: eksplisit",
+        "partial": "⚠️ Safe harbor: hanya good-faith, konfirmasi dulu",
+        "none": "⛔ Safe harbor: dinyatakan tidak ada",
+        "absent": "⛔ Safe harbor: tidak ditemukan",
+    }[report.safe_harbor_status] + evidence("Safe harbor")
+    if report.scope_assets:
+        scope = "✅ Scope: " + ", ".join(report.scope_assets[:3])
+        if len(report.scope_assets) > 3:
+            scope += f" (+{len(report.scope_assets) - 3} lagi)"
+    elif report.scope_lines:
+        scope = "✅ Scope: " + _short(report.scope_lines[0], 80)
+    else:
+        scope = "⚠️ Scope: tidak terdeteksi, belum terverifikasi"
+    if report.reward_status == "concrete":
+        reward = "✅ Reward: " + _short(" · ".join(report.rewards), 110)
+    elif report.reward_status == "discretionary":
+        reward = "⚠️ Reward: discretionary, nominal tidak pasti"
+    else:
+        reward = "⚠️ Reward: nominal tidak ditemukan"
+    channel = ", ".join(report.submit_emails) or report.submit_portal
+    kanal = (f"✅ Kanal: {_short(channel, 80)}" if channel
+             else "⚠️ Kanal: tidak ditemukan di halaman")
+    if report.verdict == VERDICT_NO_GO:
+        checklist = ("⛔ Jangan testing sebelum gate gagal berubah · "
+                     "akun tes sendiri · hanya in-scope")
+    elif report.verdict == VERDICT_CONDITIONAL:
+        checklist = ("Checklist: konfirmasi gate ⚠️ dulu · akun tes "
+                     "sendiri · hanya in-scope")
+    else:
+        checklist = ("Checklist: akun tes sendiri · hanya in-scope · "
+                     "cek duplikat sebelum report")
+    if report.truncated:
+        checklist += " · halaman terpotong, sinyal bisa terlewat"
+    return "\n".join([f"{icon} {report.verdict} — {name}",
+                      fee, safe, scope, reward, kanal, checklist])
 
 
 # --------------------------------------------------------------------------

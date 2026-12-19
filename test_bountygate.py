@@ -124,10 +124,32 @@ class VerdictTests(unittest.TestCase):
 
     def test_format_report_is_chat_ready(self):
         text = format_report(analyze_html(GO_HTML, "https://examplebank.com/bounty"))
-        self.assertIn("BountyGate: GO", text)
-        self.assertIn("Gate-check:", text)
-        self.assertIn("Checklist sebelum testing:", text)
-        self.assertIn("belum terverifikasi", text)
+        lines = text.splitlines()
+        self.assertLessEqual(len(lines), 8)
+        self.assertTrue(lines[0].startswith("🟢 GO — "))
+        self.assertIn("Fee: $0", text)
+        self.assertIn("Safe harbor: eksplisit", text)
+        self.assertIn("*.examplebank.com", text)
+        self.assertIn("Critical: up to $5,000", text)
+        self.assertIn("security@examplebank.com", text)
+        self.assertTrue(lines[-1].startswith("Checklist: "))
+
+    def test_format_report_no_go_is_short_with_evidence(self):
+        text = format_report(analyze_html(PAID_FEE_HTML, "https://paygate.io/bounty"))
+        lines = text.splitlines()
+        self.assertLessEqual(len(lines), 8)
+        self.assertTrue(lines[0].startswith("🔴 NO-GO — "))
+        self.assertIn("Fee: berbayar", text)
+        self.assertIn("Jangan testing", lines[-1])
+
+    def test_format_report_fetch_failure_is_three_lines(self):
+        with mock.patch.object(bountygate, "fetch_url",
+                               side_effect=FetchError("boom")):
+            text = format_report(analyze_url("https://example.com/bounty"))
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].startswith("🔴 NO-GO — "))
+        self.assertIn("boom", lines[1])
 
     def test_extract_url_from_chat(self):
         self.assertEqual(

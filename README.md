@@ -84,40 +84,13 @@ the local CLI above, which exercises identical logic.
 `python3 agent.py --cli examples/sample-program.html`
 
 ```text
-🟢 BountyGate: GO
-Program: ExampleBank Bug Bounty Program
-URL: examples/sample-program.html
-
-Gate-check:
-✅ Fee submit: Gratis menurut halaman program. Tetap verifikasi di layar submit sebelum kirim.
-   Bukti: "Welcome, security researchers. It is free to submit a report; there is no submission fee."
-✅ Safe harbor: Safe harbor eksplisit ditemukan.
-   Bukti: "We provide safe harbor for good-faith security research. We will not pursue legal action against researchers who act in good faith and follow this policy."
-✅ Scope: Aset/scope disebut di halaman: *.examplebank.com, app.examplebank.com
-✅ Reward: Reward nominal ditemukan.
-   Bukti: "Critical: up to $5,000"
-✅ Kanal submit: Kanal report ditemukan: security@examplebank.com
-
-Reward disebut:
-- Critical: up to $5,000
-- High: $1,000 - $2,500
-- Medium: $250 - $1,000
-- Low: $50 - $250
-
-Larangan penting di halaman:
-- Do not perform denial of service attacks, access other users' data, or use social engineering against our staff.
-
-Checklist sebelum testing:
-1. Pakai akun tes milik sendiri; jangan sentuh data/akun pengguna lain.
-2. Testing hanya di aset in-scope (*.examplebank.com, app.examplebank.com); di luar itu berhenti.
-3. Tanpa DoS, brute-force masif, social engineering, atau spam.
-4. Retest temuan dengan kontrol logged-in dan guest sebelum klasifikasi.
-5. Cek duplikat/known-issue sebelum menulis report (jaga reputasi).
-6. Siapkan bukti: langkah repro bernomor, request/response, screenshot, dampak nyata — bukan sekadar dugaan.
-7. Verifikasi fee persis di layar submit; bila > $0, batalkan submit.
-8. Berhenti begitu bukti cukup; jangan eskalasi akses lebih jauh.
-
-Catatan: vonis hanya dari sinyal di halaman yang diambil. Yang tidak ditemukan = belum terverifikasi, bukan berarti aman.
+🟢 GO — ExampleBank Bug Bounty Program
+✅ Fee: $0, gratis
+✅ Safe harbor: eksplisit
+✅ Scope: *.examplebank.com, app.examplebank.com
+✅ Reward: Critical: up to $5,000 · High: $1,000 - $2,500 · Medium: $250 - $1,000 · Low: $50 - $250
+✅ Kanal: security@examplebank.com
+Checklist: akun tes sendiri · hanya in-scope · cek duplikat sebelum report
 ```
 
 (Verdict text is in Bahasa Indonesia, the author's working language;
