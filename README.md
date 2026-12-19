@@ -79,6 +79,25 @@ the local CLI above, which exercises identical logic.
 > version and a live Agentverse/ASI:One round-trip before registration —
 > see the `TODO(verify)` block in `agent.py`.
 
+## Worked example
+
+Prompt: `Check this program: https://www.microsoft.com/en-us/msrc/bounty`
+
+Reply (7 lines, verified live 19 Dec 2026):
+
+```text
+🟡 GO BERSYARAT — Microsoft Bounty Programs | MSRCYour Privacy Choices Opt-Ou…
+⚠️ Fee: tidak ditemukan, belum terverifikasi
+⚠️ Safe harbor: hanya good-faith, konfirmasi dulu "IMPORTANT: The Microsoft Bounty Program is subject to these terms and…"
+✅ Scope: Security Partnerships: Clear Scope. Big Awards.
+✅ Reward: Earn up to $250,000 USD in bug bounty awards · Up to $100,000 USD · Up to $250,000 USD
+✅ Kanal: https://msrc.microsoft.com/report/vulnerability/new
+Checklist: konfirmasi gate ⚠️ dulu · akun tes sendiri · hanya in-scope
+```
+
+GO BERSYARAT means conditional: no hard failure, but the fee and safe
+harbor wording on that page still need confirmation before testing.
+
 ## Example output
 
 `python3 agent.py --cli examples/sample-program.html`
